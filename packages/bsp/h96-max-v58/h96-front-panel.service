@@ -1,0 +1,13 @@
+[Unit]
+Description=H96 front panel clock and status icons
+After=systemd-udev-trigger.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/h96-front-panel
+ExecStart=/usr/sbin/h96-front-panel-clock
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,206 @@
+#!/usr/bin/python3
+import datetime
+import importlib.util
+import os
+import pathlib
+import pwd
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+
+def media_worker():
+    from gi.repository import Gio, GLib
+
+    flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
+    connection = Gio.DBusConnection.new_for_address_sync(os.environ['DBUS_SESSION_BUS_ADDRESS'], flags, None, None)
+    loop = GLib.MainLoop()
+    previous = None
+
+    def call(name, path, interface, method, args, signature):
+        return connection.call_sync(name, path, interface, method, args,
+                                    GLib.VariantType.new(signature), Gio.DBusCallFlags.NONE, 1000, None).unpack()
+
+    def refresh(*_):
+        nonlocal previous
+        states = []
+        try:
+            names, = call('org.freedesktop.DBus', '/org/freedesktop/DBus',
+                          'org.freedesktop.DBus', 'ListNames', None, '(as)')
+            for name in names:
+                if not name.startswith('org.mpris.MediaPlayer2.'):
+                    continue
+                try:
+                    state, = call(name, '/org/mpris/MediaPlayer2', 'org.freedesktop.DBus.Properties',
+                                  'Get', GLib.Variant('(ss)', ('org.mpris.MediaPlayer2.Player', 'PlaybackStatus')), '(v)')
+                    states.append(state)
+                except GLib.Error:
+                    continue
+        except GLib.Error:
+            loop.quit()
+        state = 'Playing' if 'Playing' in states else 'Paused' if 'Paused' in states else 'Stopped'
+        if state != previous:
+            print(state, flush=True)
+            previous = state
+
+    def owner_changed(_c, _sender, _path, _interface, _signal, parameters):
+        if parameters.unpack()[0].startswith('org.mpris.MediaPlayer2.'):
+            refresh()
+
+    connection.signal_subscribe('org.freedesktop.DBus', 'org.freedesktop.DBus', 'NameOwnerChanged',
+                                '/org/freedesktop/DBus', None, Gio.DBusSignalFlags.NONE, owner_changed)
+    connection.signal_subscribe(None, 'org.freedesktop.DBus.Properties', 'PropertiesChanged',
+                                '/org/mpris/MediaPlayer2', 'org.mpris.MediaPlayer2.Player',
+                                Gio.DBusSignalFlags.NONE, refresh)
+    connection.connect('closed', lambda *_: loop.quit())
+    refresh()
+    loop.run()
+
+
+def main():
+    panel = pathlib.Path('/sys/class/leds/h96-front-panel')
+    message = panel / 'message'
+    leds = {name: pathlib.Path('/sys/class/leds/h96-front-panel::' + name)
+            for name in ['colon', 'usb', 'lan', 'wlan', 'play', 'pause']}
+    stop = threading.Event()
+    for sig in [signal.SIGTERM, signal.SIGINT]:
+        signal.signal(sig, lambda *_: stop.set())
+    deadline = time.monotonic() + 120
+    while not message.exists():
+        if stop.wait(.25):
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError('Front panel driver is absent')
+    (panel / 'brightness').write_text('2')
+    for led in leds.values():
+        (led / 'trigger').write_text('none')
+        (led / 'brightness').write_text('0')
+    subprocess.run(['modprobe', 'ledtrig-netdev'], check=True)
+    (leds['usb'] / 'trigger').write_text('usbport')
+    ports = [p for p in (leds['usb'] / 'ports').iterdir() if re.fullmatch(r'usb\d+-port\d+', p.name)]
+    if not ports:
+        raise RuntimeError('USB root ports are absent')
+    for port in ports:
+        port.write_text('1')
+
+    bindings = {}
+
+    def network():
+        interfaces = {'lan': [], 'wlan': []}
+        for interface in pathlib.Path('/sys/class/net').iterdir():
+            if (interface / 'device').exists():
+                interfaces['wlan' if (interface / 'wireless').exists() else 'lan'].append(interface.name)
+        for name, names in interfaces.items():
+            interface = sorted(names)[0] if names else ''
+            if bindings.get(name) == interface:
+                continue
+            led = leds[name]
+            (led / 'trigger').write_text('none')
+            (led / 'brightness').write_text('0')
+            if interface:
+                (led / 'trigger').write_text('netdev')
+                (led / 'device_name').write_text(interface)
+                (led / 'link').write_text('1')
+            bindings[name] = interface
+
+    configured_user = os.environ.get('H96_MEDIA_USER', '').strip()
+
+    media_available = importlib.util.find_spec('gi') is not None
+
+    def media_account():
+        if not media_available:
+            return None
+        if configured_user:
+            try:
+                return pwd.getpwnam(configured_user)
+            except KeyError:
+                return None
+        for runtime in sorted(pathlib.Path('/run/user').glob('[0-9]*')):
+            if int(runtime.name) >= 1000 and (runtime / 'bus').exists():
+                try:
+                    return pwd.getpwuid(int(runtime.name))
+                except KeyError:
+                    continue
+        return None
+    worker = None
+    buffer = ''
+    media_state = 'Stopped'
+    retry_at = 0
+    previous_media = None
+    previous_time = None
+    network_at = 0
+    message.write_text('boot')
+    stop.wait(2)
+    startup_deadline = time.monotonic() + 60
+    while not stop.is_set() and time.monotonic() < startup_deadline:
+        state = subprocess.run(['systemctl', 'is-system-running'], capture_output=True, text=True).stdout.strip()
+        if state not in ['initializing', 'starting']:
+            break
+        stop.wait(1)
+    try:
+        while not stop.is_set():
+            tick = time.monotonic()
+            if tick >= network_at:
+                network()
+                network_at = tick + 5
+            if worker is not None and worker.poll() is not None:
+                worker.stdout.close()
+                worker = None
+                buffer = ''
+                media_state = 'Stopped'
+                retry_at = tick + 5
+            account = media_account() if worker is None and tick >= retry_at else None
+            bus = pathlib.Path('/run/user') / str(account.pw_uid) / 'bus' if account else None
+            if worker is None and tick >= retry_at:
+                retry_at = tick + 5
+            if worker is None and bus is not None and bus.exists():
+                env = dict(os.environ, HOME=account.pw_dir, XDG_RUNTIME_DIR=str(bus.parent),
+                           DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(bus))
+                worker = subprocess.Popen([sys.executable, __file__, '--media-worker'], stdout=subprocess.PIPE,
+                                          user=account.pw_uid, group=account.pw_gid, extra_groups=[], env=env)
+                os.set_blocking(worker.stdout.fileno(), False)
+            if worker is not None:
+                try:
+                    data = os.read(worker.stdout.fileno(), 4096)
+                    buffer += data.decode()
+                    while '\n' in buffer:
+                        state, buffer = buffer.split('\n', 1)
+                        if state in ['Playing', 'Paused', 'Stopped']:
+                            media_state = state
+                except BlockingIOError:
+                    pass
+            if media_state != previous_media:
+                (leds['play'] / 'brightness').write_text(str(int(media_state == 'Playing')))
+                (leds['pause'] / 'brightness').write_text(str(int(media_state == 'Paused')))
+                previous_media = media_state
+            now = datetime.datetime.now()
+            value = now.strftime('%H%M')
+            if value != previous_time:
+                message.write_text(value)
+                previous_time = value
+            (leds['colon'] / 'brightness').write_text(str(now.second % 2))
+            stop.wait(max(.1, 1 - now.microsecond / 1e6))
+    finally:
+        if worker is not None:
+            if worker.poll() is None:
+                worker.terminate()
+                try:
+                    worker.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    worker.wait()
+            worker.stdout.close()
+        for led in leds.values():
+            (led / 'trigger').write_text('none')
+            (led / 'brightness').write_text('0')
+        message.write_text('    ')
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--media-worker']:
+        media_worker()
+    else:
+        main()

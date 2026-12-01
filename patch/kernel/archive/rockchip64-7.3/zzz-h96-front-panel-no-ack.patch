@@ -1,0 +1,36 @@
+Subject: [PATCH] auxdisplay: tm16xx: allow write-only FD6551 transfers without ACK
+
+--- a/drivers/auxdisplay/tm16xx_i2c.c
++++ b/drivers/auxdisplay/tm16xx_i2c.c
+@@ -11,6 +11,7 @@
+ #include <linux/i2c.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
++#include <linux/property.h>
+ 
+ #include "tm16xx.h"
+ 
+@@ -62,7 +63,8 @@
+ 	/* expected sequence: S Command [A] Data [A] P */
+ 	struct i2c_msg msg = {
+ 		.addr = data[0] >> 1,
+-		.flags = 0,
++		.flags = device_property_read_bool(display->dev, "fdhisi,ignore-nack") ?
++			 I2C_M_IGNORE_NAK : 0,
+ 		.len = len - 1,
+ 		.buf = &data[1],
+ 	};
+--- a/Documentation/devicetree/bindings/auxdisplay/titanmec,tm16xx.yaml
++++ b/Documentation/devicetree/bindings/auxdisplay/titanmec,tm16xx.yaml
+@@ -72,6 +72,11 @@
+       The label for the top-level LED. If omitted, the label is taken from the
+       node name (excluding the unit address). It has to uniquely identify a
+       device, i.e. no other LED class device can be assigned the same label.
++
++  fdhisi,ignore-nack:
++    type: boolean
++    description:
++      Continue write transfers when the controller omits acknowledgements.
+ 
+   max-brightness:
+     minimum: 0  # 0=off
