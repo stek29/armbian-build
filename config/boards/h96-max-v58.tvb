@@ -8,7 +8,7 @@ BOOTCONFIG="h96-max-v58-rk3588_defconfig"
 BOOT_FDT_FILE="rockchip/rk3588-h96-max-v58.dtb"
 BOOT_SCENARIO="binman"
 IMAGE_PARTITION_TABLE="gpt"
-KERNEL_TARGET="edge"
+KERNEL_TARGET="edge,bleedingedge"
 SERIALCON="ttyS2:1500000"
 
 # Keep the pair verified in the V58 RAM boot.

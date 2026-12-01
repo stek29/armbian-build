@@ -312,7 +312,7 @@ index c1458423cb69..4a7b1fcd7627 100644
 +				     "failed to get clocks for core %d\n", core->index);
  
  	core->pc_iomem = devm_platform_ioremap_resource_byname(pdev, "pc");
- 	if (IS_ERR(core->pc_iomem))
+ 	if (IS_ERR(core->pc_iomem)) {
 @@ -106,9 +101,9 @@ void rocket_core_fini(struct rocket_core *core)
  
  void rocket_core_reset(struct rocket_core *core)
