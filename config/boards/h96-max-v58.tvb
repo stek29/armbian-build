@@ -22,13 +22,3 @@ function post_family_config__h96_max_v58_mainline_uboot() {
 	declare -g BOOTDIR="u-boot-${BOARD}"
 	declare -g BOOTDELAY=3
 }
-
-function post_family_tweaks_bsp__h96_front_panel() {
-	local files="${SRC}/packages/bsp/h96-max-v58"
-	install -Dm755 "${files}/h96-front-panel-clock" "${destination}/usr/sbin/h96-front-panel-clock"
-	install -Dm644 "${files}/h96-front-panel.service" "${destination}/usr/lib/systemd/system/h96-front-panel.service"
-}
-
-function post_family_tweaks__h96_enable_front_panel() {
-	chroot_sdcard systemctl enable h96-front-panel.service
-}
