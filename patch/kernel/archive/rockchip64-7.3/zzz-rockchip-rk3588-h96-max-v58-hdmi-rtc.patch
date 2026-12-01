@@ -1,0 +1,70 @@
+Subject: [PATCH] arm64: dts: rockchip: wire V58 HDMI DDC, audio and RTC alarm
+
+Pin the HDMI connector's DDC to the GPIO-backed bus used for physical
+EDID and SCDC reads. Enable the tested HDMI0 I2S audio path.
+Use the RTC alarm IRQ on GPIO0_D3, which matches the pin mux and the
+measured level-low alarm signal.
+
+diff --git a/arch/arm64/boot/dts/rockchip/rk3588-h96-max-v58.dts b/arch/arm64/boot/dts/rockchip/rk3588-h96-max-v58.dts
+index 3811f9a73..5f8c6c50a 100644
+--- a/arch/arm64/boot/dts/rockchip/rk3588-h96-max-v58.dts
++++ b/arch/arm64/boot/dts/rockchip/rk3588-h96-max-v58.dts
+@@ -46,6 +46,16 @@ hdmi0_con_in: endpoint {
+ 		};
+ 	};
+
++	v58_hdmi_ddc: i2c-hdmi-ddc {
++		compatible = "i2c-gpio";
++		scl-gpios = <&gpio4 RK_PB7 GPIO_OPEN_DRAIN>;
++		sda-gpios = <&gpio4 RK_PC0 GPIO_OPEN_DRAIN>;
++		i2c-gpio,delay-us = <5>;
++		i2c-gpio,timeout-ms = <25>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
+ 	ir-receiver {
+ 		compatible = "gpio-ir-receiver";
+ 		gpios = <&gpio0 RK_PD4 GPIO_ACTIVE_LOW>;
+@@ -211,8 +221,8 @@ &gpu {
+
+ &hdmi0 {
+ 	frl-enable-gpios = <&gpio4 RK_PB1 GPIO_ACTIVE_LOW>;
+-	pinctrl-0 = <&hdmim0_tx0_cec &hdmim0_tx0_hpd
+-		     &hdmim0_tx0_scl &hdmim0_tx0_sda &hdmi0_tx_on_h>;
++	ddc-i2c-bus = <&v58_hdmi_ddc>;
++	pinctrl-0 = <&hdmim0_tx0_cec &hdmim0_tx0_hpd &hdmi0_tx_on_h>;
+ 	pinctrl-names = "default";
+ 	status = "okay";
+ };
+@@ -229,6 +239,10 @@ hdmi0_out_con: endpoint {
+ 	};
+ };
+
++&hdmi0_sound {
++	status = "okay";
++};
++
+ &hdptxphy0 {
+ 	status = "okay";
+ };
+@@ -284,7 +298,7 @@ hym8563: rtc@51 {
+ 		pinctrl-names = "default";
+ 		pinctrl-0 = <&hym8563_int>;
+ 		interrupt-parent = <&gpio0>;
+-		interrupts = <RK_PB0 IRQ_TYPE_LEVEL_LOW>;
++		interrupts = <RK_PD3 IRQ_TYPE_LEVEL_LOW>;
+ 		wakeup-source;
+ 	};
+ };
+@@ -315,6 +329,10 @@ rgmii_phy1: ethernet-phy@1 {
+ 	};
+ };
+
++&i2s5_8ch {
++	status = "okay";
++};
++
+ &pcie2x1l0 {
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&pcie2_0_rst>;

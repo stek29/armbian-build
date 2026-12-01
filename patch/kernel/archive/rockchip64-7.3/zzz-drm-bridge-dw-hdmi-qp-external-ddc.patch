@@ -1,0 +1,145 @@
+Subject: [PATCH] drm/bridge: dw-hdmi-qp: support an external DDC adapter
+
+Use the explicitly described external I2C bus for EDID and SCDC. Register
+the internal DDC interrupt only when using the internal master and after
+its completion and lock are initialized. Keep the external adapter
+reference for the lifetime of the bridge.
+
+diff --git a/Documentation/devicetree/bindings/display/rockchip/rockchip,rk3588-dw-hdmi-qp.yaml b/Documentation/devicetree/bindings/display/rockchip/rockchip,rk3588-dw-hdmi-qp.yaml
+--- a/Documentation/devicetree/bindings/display/rockchip/rockchip,rk3588-dw-hdmi-qp.yaml
++++ b/Documentation/devicetree/bindings/display/rockchip/rockchip,rk3588-dw-hdmi-qp.yaml
+@@ -68,6 +68,10 @@
+       - const: earc
+       - const: main
+       - const: hpd
++
++  ddc-i2c-bus:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: I2C controller wired to DDC when the internal master is unused.
+ 
+   no-hpd:
+     type: boolean
+diff --git a/drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c b/drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c
+--- a/drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c
+@@ -714,6 +714,8 @@
+ 	.functionality	= dw_hdmi_qp_i2c_func,
+ };
+ 
++static irqreturn_t dw_hdmi_qp_main_hardirq(int irq, void *dev_id);
++
+ static struct i2c_adapter *dw_hdmi_qp_i2c_adapter(struct dw_hdmi_qp *hdmi)
+ {
+ 	struct dw_hdmi_qp_i2c *i2c;
+@@ -726,6 +728,13 @@
+ 
+ 	mutex_init(&i2c->lock);
+ 	init_completion(&i2c->cmp);
++
++	/* Publish completion state before the shared IRQ, and the bus last. */
++	hdmi->i2c = i2c;
++	ret = devm_request_irq(hdmi->dev, hdmi->main_irq, dw_hdmi_qp_main_hardirq,
++			       IRQF_SHARED, dev_name(hdmi->dev), hdmi);
++	if (ret)
++		return ERR_PTR(ret);
+ 
+ 	adap = &i2c->adap;
+ 	adap->owner = THIS_MODULE;
+@@ -738,14 +747,46 @@
+ 	ret = devm_i2c_add_adapter(hdmi->dev, adap);
+ 	if (ret) {
+ 		dev_warn(hdmi->dev, "cannot add %s I2C adapter\n", adap->name);
+-		devm_kfree(hdmi->dev, i2c);
+ 		return ERR_PTR(ret);
+ 	}
+ 
+-	hdmi->i2c = i2c;
+ 	dev_info(hdmi->dev, "registered %s I2C bus driver\n", adap->name);
+ 
+ 	return adap;
++}
++
++static int dw_hdmi_qp_init_ddc(struct dw_hdmi_qp *hdmi)
++{
++	struct device_node *np = hdmi->dev->of_node;
++	struct i2c_adapter *ddc;
++
++	if (of_property_present(np, "ddc-i2c-bus")) {
++		struct device_node *bus __free(device_node) =
++			of_parse_phandle(np, "ddc-i2c-bus", 0);
++
++		if (!bus || !of_device_is_available(bus))
++			return -EINVAL;
++
++		ddc = of_get_i2c_adapter_by_node(bus);
++		if (!ddc)
++			return -EPROBE_DEFER;
++	} else {
++		ddc = dw_hdmi_qp_i2c_adapter(hdmi);
++		if (IS_ERR(ddc))
++			return PTR_ERR(ddc);
++	}
++
++	hdmi->bridge.ddc = ddc;
++	return 0;
++}
++
++static void dw_hdmi_qp_bridge_destroy(struct drm_bridge *bridge)
++{
++	struct dw_hdmi_qp *hdmi = dw_hdmi_qp_from_bridge(bridge);
++
++	/* The native adapter is devm-managed. Only an external bus was acquired. */
++	if (!hdmi->i2c)
++		i2c_put_adapter(bridge->ddc);
+ }
+ 
+ static void dw_hdmi_qp_bridge_atomic_enable(struct drm_bridge *bridge,
+@@ -1229,6 +1270,7 @@
+ }
+ 
+ static const struct drm_bridge_funcs dw_hdmi_qp_bridge_funcs = {
++	.destroy = dw_hdmi_qp_bridge_destroy,
+ 	.atomic_get_output_bus_fmts = drm_atomic_helper_bridge_get_hdmi_output_bus_fmts,
+ 	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
+ 	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
+@@ -1354,9 +1396,7 @@
+ 	dw_hdmi_qp_init_hw(hdmi);
+ 
+ 	hdmi->main_irq = plat_data->main_irq;
+-	ret = devm_request_threaded_irq(dev, plat_data->main_irq,
+-					dw_hdmi_qp_main_hardirq, NULL,
+-					IRQF_SHARED, dev_name(dev), hdmi);
++	ret = dw_hdmi_qp_init_ddc(hdmi);
+ 	if (ret)
+ 		return ERR_PTR(ret);
+ 
+@@ -1387,10 +1427,6 @@
+ 	if (plat_data->max_bpc)
+ 		hdmi->bridge.max_bpc = plat_data->max_bpc;
+ 
+-	hdmi->bridge.ddc = dw_hdmi_qp_i2c_adapter(hdmi);
+-	if (IS_ERR(hdmi->bridge.ddc))
+-		return ERR_CAST(hdmi->bridge.ddc);
+-
+ 	hdmi->bridge.hdmi_audio_max_i2s_playback_channels = 8;
+ 	hdmi->bridge.hdmi_audio_dev = dev;
+ 	hdmi->bridge.hdmi_audio_dai_port = 1;
+@@ -1466,14 +1502,16 @@
+ 
+ void dw_hdmi_qp_suspend(struct device *dev, struct dw_hdmi_qp *hdmi)
+ {
+-	disable_irq(hdmi->main_irq);
++	if (hdmi->i2c)
++		disable_irq(hdmi->main_irq);
+ }
+ EXPORT_SYMBOL_GPL(dw_hdmi_qp_suspend);
+ 
+ void dw_hdmi_qp_resume(struct device *dev, struct dw_hdmi_qp *hdmi)
+ {
+ 	dw_hdmi_qp_init_hw(hdmi);
+-	enable_irq(hdmi->main_irq);
++	if (hdmi->i2c)
++		enable_irq(hdmi->main_irq);
+ }
+ EXPORT_SYMBOL_GPL(dw_hdmi_qp_resume);
+ 
